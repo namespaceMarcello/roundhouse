@@ -44,7 +44,7 @@
 //! (900 s, a build or install), `ROUNDHOUSE_PROBES_IDLE` (120 s between two
 //! lines of a run) and `ROUNDHOUSE_PROBES_ATTEMPTS` (400 emits) bound a run;
 //! `ROUNDHOUSE_PROBES_TIMES=1` prints the wall time of each phase;
-//! `ROUNDHOUSE_PROBES_PRUNE=0` makes Go emit again after each build failure
+//! `ROUNDHOUSE_PROBES_PRUNE=0` makes Go and TypeScript emit again after each build failure
 //! instead of taking the failing functions out of the emitted source.
 //!
 //! Each child runs in a process group of its own, so that a limit kills its
@@ -1025,28 +1025,97 @@ fn owner_at(lines: &[String], line: usize, definition: &Regex) -> Option<Owner> 
         .and_then(|name| owner_named(&name))
 }
 
-/// The cells `ids` taken out of an emitted Go app: their functions and runners
+/// Whether a target takes the cells that did not build out of the emitted
+/// source (`take_out_cells`) instead of emitting again: `ROUNDHOUSE_PROBES_PRUNE=0`
+/// turns it off.
+fn prune() -> bool {
+    std::env::var("ROUNDHOUSE_PROBES_PRUNE").map_or(true, |v| v != "0")
+}
+
+/// Where an emitted app holds the cells, for `take_out_cells`.
+struct Layout {
+    /// The model, in the emitted tree.
+    model: &'static str,
+    /// The names cell `id` defines in the model: its function and its runner.
+    names: fn(usize) -> [String; 2],
+    /// The model's source without the definitions named and the import lines
+    /// given (1-based); `None` when it is not read as expected.
+    remove: fn(&str, &std::collections::BTreeSet<String>, &std::collections::BTreeSet<usize>) -> Option<String>,
+    /// The controller whose `index` calls every runner (`compose`), and a
+    /// runner's call there (its id in group 1), for a target that builds the
+    /// controller with the model.
+    controller: Option<(&'static str, &'static str)>,
+}
+
+const GO_LAYOUT: Layout = Layout {
+    model: "app/v2/article.go",
+    names: |id| [format!("Article_fz_{id}"), format!("Article_fz_run_{id}")],
+    remove: |src, names, unused| without_import_lines(src, unused).and_then(|s| without_go_functions(&s, names)),
+    controller: Some(("app/v2/articles_controller.go", r"Article_fz_run_(\d+)\(\)(?:, )?")),
+};
+
+/// The driver imports the model alone (`tsx` loads what it imports), so the
+/// controller's calls to the runners are never loaded.
+const TYPESCRIPT_LAYOUT: Layout = Layout {
+    model: "app/models/article.ts",
+    names: |id| [format!("fz_{id}"), format!("fz_run_{id}")],
+    remove: |src, names, unused| unused.is_empty().then(|| without_typescript_members(src, names)).flatten(),
+    controller: None,
+};
+
+/// The cells `ids` taken out of an emitted app: their functions and runners
 /// in the model, their runners' calls in `ArticlesController#index` (which
 /// `compose` makes call every runner); and the model's import lines `unused`.
 /// False, with nothing written, when the model is not read as expected.
-fn go_take_out(emitted: &Path, ids: &std::collections::BTreeSet<usize>, unused: &std::collections::BTreeSet<usize>) -> bool {
-    let model = emitted.join("app/v2/article.go");
+fn take_out_cells(
+    emitted: &Path,
+    layout: &Layout,
+    ids: &std::collections::BTreeSet<usize>,
+    unused: &std::collections::BTreeSet<usize>,
+) -> bool {
+    let model = emitted.join(layout.model);
     let Ok(source) = std::fs::read_to_string(&model) else { return false };
-    let names: std::collections::BTreeSet<String> =
-        ids.iter().flat_map(|id| [format!("Article_fz_{id}"), format!("Article_fz_run_{id}")]).collect();
-    let Some(rest) = without_import_lines(&source, unused).and_then(|s| without_go_functions(&s, &names)) else {
+    let names: std::collections::BTreeSet<String> = ids.iter().flat_map(|&id| (layout.names)(id)).collect();
+    let Some(rest) = (layout.remove)(&source, &names, unused) else {
         return false;
     };
-    std::fs::write(&model, rest).expect("write the pruned Go model");
-    let controller = emitted.join("app/v2/articles_controller.go");
-    if let Ok(text) = std::fs::read_to_string(&controller) {
-        let runner_call = Regex::new(r"Article_fz_run_(\d+)\(\)(?:, )?").unwrap();
-        let calls = runner_call.replace_all(&text, |c: &regex::Captures| {
-            if c[1].parse().is_ok_and(|id: usize| ids.contains(&id)) { String::new() } else { c[0].to_string() }
-        });
-        std::fs::write(&controller, calls.replace(", }", "}")).expect("write the pruned Go controller");
+    std::fs::write(&model, rest).expect("write the pruned model");
+    if let Some((controller, call)) = layout.controller {
+        let controller = emitted.join(controller);
+        if let Ok(text) = std::fs::read_to_string(&controller) {
+            let runner_call = Regex::new(call).unwrap();
+            let calls = runner_call.replace_all(&text, |c: &regex::Captures| {
+                if c[1].parse().is_ok_and(|id: usize| ids.contains(&id)) { String::new() } else { c[0].to_string() }
+            });
+            std::fs::write(&controller, calls.replace(", }", "}")).expect("write the pruned controller");
+        }
     }
     true
+}
+
+/// `src` (an emitted TypeScript class) without its members named in
+/// `names`: each from the line that opens it at the class's indentation
+/// (`  static fz_1(a0: string): string {`) to the first line that closes it
+/// there (`  }`), as the emitter writes a member, or that line alone when it
+/// closes on it. Lines, not braces: a regular expression literal such as
+/// `/^\d+{/` holds an unbalanced brace. `None` when a member named does not close.
+pub fn without_typescript_members(src: &str, names: &std::collections::BTreeSet<String>) -> Option<String> {
+    let definition = Regex::new(r"^  (?:static\s+)?(?:async\s+)?([A-Za-z_$][\w$]*)\s*[(<]").unwrap();
+    let mut out = String::with_capacity(src.len());
+    let mut dropping = false;
+    for line in src.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\n', '\r']);
+        if dropping {
+            dropping = text != "  }";
+            continue;
+        }
+        if definition.captures(text).is_some_and(|c| names.contains(&c[1])) {
+            dropping = !text.trim_end().ends_with('}');
+            continue;
+        }
+        out.push_str(line);
+    }
+    (!dropping).then_some(out)
 }
 
 /// `src` (Go) without the import specs on `lines` (1-based); `None` when one
@@ -1332,7 +1401,7 @@ pub enum Exec {
     /// It started, and stopped before its end (a crash, a limit): its output so far.
     Crash { stdout: String, message: String },
     /// It built only once the cells whose code did not build were taken out
-    /// of the emitted source (Go, `go_prune`): their errors, and what the
+    /// of the emitted source (Go and TypeScript, `take_out_cells`): their errors, and what the
     /// program of the other cells then did. One emit settles every build
     /// error, where each wave of the compiler's errors would cost an emit.
     Pruned { built: Vec<(Owner, String)>, then: Box<Exec> },
@@ -2136,8 +2205,7 @@ impl Target for Go {
     }
 
     fn take_out(&self, emitted: &Path, ids: &std::collections::BTreeSet<usize>) -> bool {
-        std::env::var("ROUNDHOUSE_PROBES_PRUNE").map_or(true, |v| v != "0")
-            && go_take_out(emitted, ids, &std::collections::BTreeSet::new())
+        prune() && take_out_cells(emitted, &GO_LAYOUT, ids, &std::collections::BTreeSet::new())
     }
 
     fn run(&self, emitted: &Path, probes: &[&Probe], _expected: &BTreeMap<usize, Expected>) -> Option<Exec> {
@@ -2175,7 +2243,7 @@ impl Target for Go {
         // built again; anything else (an error no cell owns, an encoder's)
         // ends the pruning, and the round settles as a plain build failure.
         // `ROUNDHOUSE_PROBES_PRUNE=0` emits again after every wave.
-        let prune = std::env::var("ROUNDHOUSE_PROBES_PRUNE").map_or(true, |v| v != "0");
+        let prune = prune();
         let unused_import = Regex::new(r#"^article\.go:(\d+): "[^"]+" imported (?:as \w+ )?and not used$"#).unwrap();
         let mut live: Vec<&Probe> = probes.to_vec();
         let mut pruned: Vec<(Owner, String)> = Vec::new();
@@ -2203,7 +2271,7 @@ impl Target for Go {
             let cells_only = owned.iter().all(|(o, _)| matches!(o, Owner::Probe(_)));
             let progress = live.iter().any(|p| ids.contains(&p.id)) || !unused.is_empty();
             let attempted = prune && others == 0 && cells_only && progress;
-            let taken = attempted && go_take_out(emitted, &ids, &unused);
+            let taken = attempted && take_out_cells(emitted, &GO_LAYOUT, &ids, &unused);
             if !taken && prune && times_on() {
                 ATTEMPTS.lock().unwrap().push(format!(
                     "  (pruning stops: {} errors owned, cells only {cells_only}, {others} not owned, {} unused imports, progress {progress}, \
@@ -2264,61 +2332,118 @@ impl Target for TypeScript {
         BuildTarget::Typescript
     }
 
+    fn take_out(&self, emitted: &Path, ids: &std::collections::BTreeSet<usize>) -> bool {
+        prune() && typescript_take_out(emitted, ids)
+    }
+
     fn run(&self, emitted: &Path, probes: &[&Probe], _expected: &BTreeMap<usize, Expected>) -> Option<Exec> {
-        let mut install = Command::new("npm");
-        install.args(["install", "--silent", "--no-audit", "--no-fund"]).current_dir(emitted);
-        ran_or_timed_out(&timed("npm install", || run_within(install, build_limit()))?, "npm install");
-        let mut driver = String::from("import { Article } from \"./app/models/article.js\";\nconsole.log(\"FZ-LOADED\");\n");
-        for p in probes {
-            let _ = writeln!(
-                driver,
-                "try {{ console.log(`FZ {0} ${{JSON.stringify(Article.fz_run_{0}())}}`) }} catch (e) {{ console.log(`FZ {0} PANIC ${{JSON.stringify(String(e).slice(0, 200))}}`) }}",
-                p.id
-            );
-        }
-        driver.push_str("console.log(\"FZ-DONE\");\n");
-        std::fs::write(emitted.join("differential_probes.ts"), driver).expect("write the TypeScript driver");
-        let mut run = Command::new("npx");
-        run.args(["tsx", "differential_probes.ts"]).current_dir(emitted);
-        let ran = timed("tsx run", || run_within(run, run_limit()))?;
-        if ran.stdout.lines().any(|l| l == "FZ-DONE") {
-            return Some(Exec::Ran(vec![ran.stdout]));
-        }
-        if ran.stdout.lines().any(|l| l == "FZ-LOADED") {
-            let message = if ran.timed_out { "no output within the idle limit".to_string() } else { tail(&ran.stderr) };
-            return Some(Exec::Crash { stdout: ran.stdout, message });
-        }
-        let model = emitted.join("app/models/article.ts");
+        link_node_modules(emitted)?;
+        let write_driver = |probes: &[&Probe]| {
+            let mut driver =
+                String::from("import { Article } from \"./app/models/article.js\";\nconsole.log(\"FZ-LOADED\");\n");
+            for p in probes {
+                let _ = writeln!(
+                    driver,
+                    "try {{ console.log(`FZ {0} ${{JSON.stringify(Article.fz_run_{0}())}}`) }} catch (e) {{ console.log(`FZ {0} PANIC ${{JSON.stringify(String(e).slice(0, 200))}}`) }}",
+                    p.id
+                );
+            }
+            driver.push_str("console.log(\"FZ-DONE\");\n");
+            std::fs::write(emitted.join("differential_probes.ts"), driver).expect("write the TypeScript driver");
+        };
+        let model = emitted.join(TYPESCRIPT_LAYOUT.model);
         let error = Regex::new(r"(?m)^.*app/models/article\.ts:(\d+):\d+.*$").unwrap();
         // A class member at the class's indentation, or a function at the top.
         let definition =
             Regex::new(r"^(?:  (?:static\s+)?(?:async\s+)?(?:get\s+|set\s+)?|(?:export\s+)?function\s+)(?P<name>[A-Za-z_$][\w$]*)\s*[(<]")
                 .unwrap();
-        // tsx shows the first five errors of a module that does not load, so each
-        // wave of five cost an emit (25 emits, 494 s, on 7,309 cells). esbuild itself,
-        // with no log limit, shows them all: one emit settles the whole wave. Its
-        // errors name `article.ts:<line>` on the line after the message.
-        let mut esbuild = Command::new(emitted.join("node_modules/.bin/esbuild"));
-        esbuild.args(["app/models/article.ts", "--log-limit=0", "--color=false", "--outfile=/dev/null"]).current_dir(emitted);
-        let wave = timed("esbuild", || run_within(esbuild, build_limit()))
-            .map(|r| {
-                let at = Regex::new(r"\[ERROR\] ([^\n]*)\n\s*\n\s*(?:\S*/)?app/models/article\.ts:(\d+):\d+:").unwrap();
-                at.captures_iter(&format!("{}\n{}", r.stdout, r.stderr))
-                    .map(|c| (model.clone(), c[2].parse::<usize>().unwrap(), format!("article.ts:{}: {}", &c[2], &c[1])))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let (owned, mut outside) = if wave.is_empty() {
-            let mentions = error
-                .captures_iter(&ran.stderr)
-                .map(|c| (model.clone(), c[1].parse().unwrap(), c[0].trim().to_string()));
-            attribute(mentions, &definition)
-        } else {
-            attribute(wave.into_iter(), &definition)
+        let at = Regex::new(r"\[ERROR\] ([^\n]*)\n\s*\n\s*(?:\S*/)?app/models/article\.ts:(\d+):\d+:").unwrap();
+        // A module that does not load names its cells' errors in waves, each wave
+        // an emit if those cells left by emitting again. Instead their methods
+        // leave the emitted model, and it is loaded again; anything else (an
+        // error no cell owns, an encoder's) ends the pruning, and the round
+        // settles as a plain build failure, as on Go.
+        let mut live: Vec<&Probe> = probes.to_vec();
+        let mut pruned: Vec<(Owner, String)> = Vec::new();
+        let wrap = |exec: Exec, pruned: Vec<(Owner, String)>| {
+            if pruned.is_empty() { exec } else { Exec::Pruned { built: pruned, then: Box::new(exec) } }
         };
-        if owned.is_empty() && outside.is_empty() {
-            outside.push(if ran.timed_out { "timed out while loading".into() } else { tail(&ran.stderr) });
+        loop {
+            write_driver(&live);
+            let mut run = Command::new("npx");
+            run.args(["tsx", "differential_probes.ts"]).current_dir(emitted);
+            let ran = timed("tsx run", || run_within(run, run_limit()))?;
+            if ran.stdout.lines().any(|l| l == "FZ-DONE") {
+                return Some(wrap(Exec::Ran(vec![ran.stdout]), pruned));
+            }
+            if ran.stdout.lines().any(|l| l == "FZ-LOADED") {
+                let message = if ran.timed_out { "no output within the idle limit".to_string() } else { tail(&ran.stderr) };
+                return Some(wrap(Exec::Crash { stdout: ran.stdout, message }, pruned));
+            }
+            // tsx shows the first five errors of a module that does not load, so each
+            // wave of five cost an emit (25 emits, 494 s, on 7,309 cells). esbuild itself,
+            // with no log limit, shows them all. Its errors name `article.ts:<line>` on
+            // the line after the message.
+            let mut esbuild = Command::new(emitted.join("node_modules/.bin/esbuild"));
+            esbuild.args(["app/models/article.ts", "--log-limit=0", "--color=false", "--outfile=/dev/null"]).current_dir(emitted);
+            let wave = timed("esbuild", || run_within(esbuild, build_limit()))
+                .map(|r| {
+                    at.captures_iter(&format!("{}\n{}", r.stdout, r.stderr))
+                        .map(|c| (model.clone(), c[2].parse::<usize>().unwrap(), format!("article.ts:{}: {}", &c[2], &c[1])))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let (owned, mut outside) = if wave.is_empty() {
+                let mentions = error
+                    .captures_iter(&ran.stderr)
+                    .map(|c| (model.clone(), c[1].parse().unwrap(), c[0].trim().to_string()));
+                attribute(mentions, &definition)
+            } else {
+                attribute(wave.into_iter(), &definition)
+            };
+            if owned.is_empty() && outside.is_empty() {
+                outside.push(if ran.timed_out { "timed out while loading".into() } else { tail(&ran.stderr) });
+            }
+            let ids: std::collections::BTreeSet<usize> =
+                owned.iter().filter_map(|(o, _)| if let Owner::Probe(id) = o { Some(*id) } else { None }).collect();
+            let cells_only = outside.is_empty() && owned.iter().all(|(o, _)| matches!(o, Owner::Probe(_)));
+            let progress = live.iter().any(|p| ids.contains(&p.id));
+            let taken = prune() && cells_only && progress && take_out_cells(emitted, &TYPESCRIPT_LAYOUT, &ids, &Default::default());
+            pruned.extend(owned);
+            if !taken {
+                return Some(Exec::Build { owned: pruned, outside });
+            }
+            live.retain(|p| !ids.contains(&p.id));
         }
-        Some(Exec::Build { owned, outside })
     }
+}
+
+/// The cells `ids` taken out of an emitted TypeScript tree
+/// (`take_out_cells`), whatever `ROUNDHOUSE_PROBES_PRUNE` says.
+pub fn typescript_take_out(emitted: &Path, ids: &std::collections::BTreeSet<usize>) -> bool {
+    take_out_cells(emitted, &TYPESCRIPT_LAYOUT, ids, &std::collections::BTreeSet::new())
+}
+
+/// `node_modules` for an emitted TypeScript tree: installed once per
+/// process, in a directory of its own that outlives the trees, and linked
+/// into each (every emit writes the same `package.json`; one that differs is
+/// installed again), where a run that emits 20 times installed 19 times.
+fn link_node_modules(emitted: &Path) -> Option<()> {
+    static INSTALLED: Mutex<Option<(String, std::path::PathBuf)>> = Mutex::new(None);
+    let package = std::fs::read_to_string(emitted.join("package.json")).expect("the emitted package.json");
+    let mut installed = INSTALLED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if installed.as_ref().is_none_or(|(p, _)| *p != package) {
+        let dir = scratch::dir("differential-probes-node");
+        std::fs::write(dir.join("package.json"), &package).expect("write package.json");
+        let mut install = Command::new("npm");
+        install.args(["install", "--silent", "--no-audit", "--no-fund"]).current_dir(&dir);
+        ran_or_timed_out(&timed("npm install", || run_within(install, build_limit()))?, "npm install");
+        *installed = Some((package, dir));
+    }
+    let (_, dir) = installed.as_ref().unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join("node_modules"), emitted.join("node_modules")).expect("link node_modules");
+    #[cfg(not(unix))]
+    panic!("the TypeScript probes link node_modules, which needs a Unix symlink");
+    Some(())
 }

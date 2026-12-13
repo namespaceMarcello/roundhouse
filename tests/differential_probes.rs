@@ -350,3 +350,43 @@ fn pruning_takes_a_go_function_out_whole_and_nothing_else() {
     );
     assert_eq!(differential_probes::without_import_lines(imports, &at(3)), None, "not an import spec");
 }
+
+#[test]
+fn pruning_takes_a_typescript_member_out_whole_and_nothing_else() {
+    use differential_probes::without_typescript_members;
+    let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::BTreeSet<_>>();
+    // A regular expression with an unbalanced brace, template literals and strings holding braces,
+    // a nested block closing at four spaces: none of them ends the member; `  }` does.
+    let src = "export class Article extends ApplicationRecord {\n  static fz_enc_s(v: string): string {\n    return \"s:\" + v;\n  }\n  static fz_1(a0: string): string {\n    if (/^\\d+{/.test(a0)) {\n      return `${a0}}`;\n    }\n    return \"{\" + '}';\n  }\n  static fz_run_1(): string[] { return [\"}\"]; }\n  static fz_2(a0: string): string {\n    return a0;\n  }\n}\n";
+    assert_eq!(
+        without_typescript_members(src, &names(&["fz_1", "fz_run_1"])).as_deref(),
+        Some("export class Article extends ApplicationRecord {\n  static fz_enc_s(v: string): string {\n    return \"s:\" + v;\n  }\n  static fz_2(a0: string): string {\n    return a0;\n  }\n}\n")
+    );
+    assert_eq!(
+        without_typescript_members(src, &names(&["fz_2"])).as_deref(),
+        Some(src.replace("  static fz_2(a0: string): string {\n    return a0;\n  }\n", "").as_str())
+    );
+    assert_eq!(without_typescript_members(src, &names(&["fz_9"])).as_deref(), Some(src), "nothing to take out");
+    let unclosed = "export class Article {\n  static fz_1(): string {\n    return \"\";\n}\n";
+    assert_eq!(without_typescript_members(unclosed, &names(&["fz_1"])), None, "unclosed");
+}
+
+/// A take-out that takes another cell need not show in a run: on the table of
+/// 2026-12-13 the TypeScript run passed with one, the round falling back on an
+/// emit without the cells.
+#[test]
+fn the_typescript_take_out_removes_the_cell_named_and_its_runner_and_no_other() {
+    use differential_probes::typescript_take_out;
+    let dir = std::env::temp_dir().join(format!("differential-probes-take-out-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("app/models")).expect("mkdir");
+    let cell = |id: u32| {
+        format!("  static fz_{id}(a0: string): string {{\n    return a0;\n  }}\n  static fz_run_{id}(): string[] {{\n    return [Article.fz_{id}(\"a\")];\n  }}\n")
+    };
+    let model = |ids: &[u32]| format!("export class Article {{\n{}}}\n", ids.iter().map(|&id| cell(id)).collect::<String>());
+    std::fs::write(dir.join("app/models/article.ts"), model(&[1, 2, 3])).expect("write the model");
+    let taken = typescript_take_out(&dir, &std::collections::BTreeSet::from([2]));
+    let left = std::fs::read_to_string(dir.join("app/models/article.ts")).expect("read the model");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(taken, "the model was not read as expected");
+    assert_eq!(left, model(&[1, 3]));
+}
