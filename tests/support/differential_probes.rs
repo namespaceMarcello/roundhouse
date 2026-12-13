@@ -38,6 +38,12 @@
 //! `ROUNDHOUSE_PROBES_BLESS=1` rewrites the ledger. The target's `KNOWN`
 //! gives each silent family its reason.
 //!
+//! The view probes (`check_views`, `VIEW_PRODUCTIONS`) are a table of their
+//! own: a view helper the apps call, in a position of an ERB view of the blog
+//! (`VIEW_POSITIONS`), on the String edge values; the emitted Ruby serves each
+//! cell's page in process, and ActionView 8.1.4 under `load_defaults 8.1`
+//! answers first (`differential_probes_view_oracle.rb`). Ledger `ruby-view`.
+//!
 //! Environment: `ROUNDHOUSE_PROBES=<substring>[ | <substring>...]` keeps the cells whose name
 //! contains it; `ROUNDHOUSE_PROBES_REPORT=<file>` writes every cell as JSON;
 //! `ROUNDHOUSE_PROBES_BLESS=1` rewrites the ledger; `ROUNDHOUSE_PROBES_TIMEOUT`
@@ -803,6 +809,12 @@ impl Probe {
         src
     }
 
+    /// What the cell runs, for a message: its method, or a view cell's ERB
+    /// (`{v}` standing for the value).
+    pub fn source(&self) -> String {
+        if self.cell.starts_with(VIEW_CELL) { format!("{}\n", self.body.join("\n")) } else { self.method() }
+    }
+
     fn runner(&self, tuples: &[Vec<String>]) -> String {
         let mut src = format!("def self.fz_run_{}\n  out = []\n", self.id);
         for tuple in tuples {
@@ -848,12 +860,17 @@ fn edge_tuples(params: &[(String, Ty)]) -> Vec<Vec<String>> {
 }
 
 /// The whole table, or the cells whose name contains `ROUNDHOUSE_PROBES`.
-pub fn matrix() -> Vec<Probe> {
+/// `ROUNDHOUSE_PROBES=<substring>[ | <substring>...]`: whether a cell is kept.
+fn cell_filter() -> impl Fn(&str) -> bool {
     let filter: Option<Vec<String>> = std::env::var("ROUNDHOUSE_PROBES")
         .ok()
         .filter(|f| !f.is_empty())
         .map(|f| f.split(" | ").map(String::from).collect());
-    let keep = |cell: &str| filter.as_ref().is_none_or(|fs| fs.iter().any(|f| cell.contains(f.as_str())));
+    move |cell: &str| filter.as_ref().is_none_or(|fs| fs.iter().any(|f| cell.contains(f.as_str())))
+}
+
+pub fn matrix() -> Vec<Probe> {
+    let keep = cell_filter();
     let mut probes = Vec::new();
     let mut id = 0;
     for &(name, ret, template, args) in PRODUCTIONS {
@@ -943,13 +960,20 @@ pub fn cruby(probes: &[Probe]) -> Option<BTreeMap<usize, Expected>> {
             "id": p.id, "ret": p.ret.code(), "src": indented(p.method()), "tuples": p.tuples,
         })).collect::<Vec<_>>(),
     });
+    run_oracle(&dir, "differential_probes_oracle.rb", &input)
+}
+
+/// An oracle's answers, by cell id: the script (in `tests/support/`) reads
+/// `input` from a file in `dir`, which it then removes; `None` once
+/// `prerequisite::missing` said why there are none.
+fn run_oracle(dir: &Path, script: &str, input: &Value) -> Option<BTreeMap<usize, Expected>> {
     let path = dir.join("probes.json");
-    std::fs::write(&path, serde_json::to_vec(&input).unwrap()).expect("write probes.json");
-    let oracle = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/differential_probes_oracle.rb");
+    std::fs::write(&path, serde_json::to_vec(input).unwrap()).expect("write probes.json");
+    let oracle = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support").join(script);
     let mut command = Command::new("ruby");
     command.arg(&oracle).arg(&path);
     let output = run_within(command, build_limit());
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(dir);
     let output = output?;
     if output.code == Some(3) {
         prerequisite::missing(output.stderr.trim());
@@ -957,7 +981,7 @@ pub fn cruby(probes: &[Probe]) -> Option<BTreeMap<usize, Expected>> {
     }
     assert!(
         output.success,
-        "the CRuby oracle {}:\n{}\n{}",
+        "the oracle {script} {}:\n{}\n{}",
         if output.timed_out { "timed out" } else { "failed" },
         output.stderr,
         tail(&output.stdout)
@@ -1490,7 +1514,8 @@ pub struct Outcome {
     pub probes: Vec<Probe>,
     pub expected: BTreeMap<usize, Expected>,
     pub verdicts: BTreeMap<usize, Verdict>,
-    /// Cells CRuby answered in type on no tuple: not tested.
+    /// Cells the oracle answered on no tuple (CRuby in type; ActionView, for
+    /// the view cells, without raising): not tested.
     pub dropped: Vec<String>,
 }
 
@@ -1675,6 +1700,10 @@ fn control_id(t: Ty) -> usize {
 /// their own would cost a whole emit), and must all have answered at the end.
 pub fn run(target: &dyn Target) -> Option<Outcome> {
     let mut probes = matrix();
+    // A filter that selects only view cells is the view test's (`run_views`).
+    if probes.is_empty() && !view_matrix().is_empty() {
+        return None;
+    }
     assert!(!probes.is_empty(), "ROUNDHOUSE_PROBES matches no cell of the table");
     let controls = controls();
     let expected = timed("oracle", || cruby(&[probes.clone(), controls.clone()].concat()))?;
@@ -1828,8 +1857,8 @@ pub fn glob(pattern: &str, text: &str) -> bool {
     true
 }
 
-fn ledger_path(target: &dyn Target) -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/differential_probes/{}.ledger", target.name()))
+fn ledger_path(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/differential_probes/{name}.ledger"))
 }
 
 const LEDGER_HEADER: &str = "\
@@ -1850,7 +1879,14 @@ pub fn check(target: &dyn Target, known: &[Known], varying: &[&str]) {
     let start = Instant::now();
     let Some(outcome) = run(target) else { return };
     print_times(target.name(), start.elapsed());
-    report(target, &outcome);
+    judge(target.name(), LEDGER_HEADER, &outcome, known, varying);
+}
+
+/// A run's verdicts held to the ledger `tests/differential_probes/<name>.ledger`
+/// (`header` heads it when blessed), with a reason in `known` for every cell
+/// that fails silently.
+fn judge(name: &str, header: &str, outcome: &Outcome, known: &[Known], varying: &[&str]) {
+    report(name, outcome);
     let filtered = std::env::var("ROUNDHOUSE_PROBES").is_ok_and(|f| !f.is_empty());
     let by_id: BTreeMap<usize, &Probe> = outcome.probes.iter().map(|p| (p.id, p)).collect();
     // cell -> (kind, detail); the detail of `wrong` is the tuples it answers wrong on.
@@ -1872,10 +1908,10 @@ pub fn check(target: &dyn Target, known: &[Known], varying: &[&str]) {
     for cell in &outcome.dropped {
         actual.insert(cell.clone(), ("dropped", String::new()));
     }
-    let path = ledger_path(target);
+    let path = ledger_path(name);
     if std::env::var("ROUNDHOUSE_PROBES_BLESS").is_ok_and(|b| !b.is_empty()) {
         assert!(!filtered, "ROUNDHOUSE_PROBES_BLESS rewrites the whole ledger: unset ROUNDHOUSE_PROBES");
-        let mut text = String::from(LEDGER_HEADER);
+        let mut text = String::from(header);
         for (cell, (kind, detail)) in &actual {
             match detail.is_empty() {
                 true => writeln!(text, "{kind}\t{cell}"),
@@ -1919,7 +1955,7 @@ pub fn check(target: &dyn Target, known: &[Known], varying: &[&str]) {
          failing cells with no reason in KNOWN ({}): {}\nKNOWN lines that would cover them:\n{}\n\n\
          KNOWN entries with no failing cell left (remove them):\n{}\n\n\
          A change that is intended: ROUNDHOUSE_PROBES_BLESS=1 on the whole table rewrites the ledger.",
-        target.name(),
+        name,
         ran.len(),
         changed.len(),
         path.display(),
@@ -1927,7 +1963,7 @@ pub fn check(target: &dyn Target, known: &[Known], varying: &[&str]) {
         shown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"),
         unexplained.len(),
         unexplained.iter().take(10).map(|c| c.as_str()).collect::<Vec<_>>().join(", "),
-        suggest(&outcome, &unexplained).join("\n"),
+        suggest(outcome, &unexplained).join("\n"),
         stale.join("\n"),
     );
 }
@@ -2047,21 +2083,22 @@ fn wrong_tuples(tuples: &[Vec<String>], want: &[String], got: &[String]) -> Stri
 }
 
 fn describe(probe: &Probe, expected: &Expected, verdict: &Verdict) -> String {
+    let oracle = if probe.cell.starts_with(VIEW_CELL) { "ActionView" } else { "CRuby" };
     let detail = match verdict {
         Verdict::Wrong { want, got } if want.len() == got.len() => expected
             .tuples
             .iter()
             .zip(want.iter().zip(got))
             .filter(|(_, (w, g))| !same_answer(w, g))
-            .map(|(t, (w, g))| format!("    ({}) CRuby {w:?}, target {g:?}", t.join(", ")))
+            .map(|(t, (w, g))| format!("    ({}) {oracle} {w:?}, target {g:?}", t.join(", ")))
             .collect::<Vec<_>>()
             .join("\n"),
-        Verdict::Wrong { want, got } => format!("    CRuby {want:?}\n    target {got:?}"),
+        Verdict::Wrong { want, got } => format!("    {oracle} {want:?}\n    target {got:?}"),
         Verdict::Unstable(runs) => format!("    runs answered {runs:?}"),
         Verdict::Build(m) | Verdict::Panic(m) | Verdict::Refused(m) => format!("    {}", m.lines().next().unwrap_or("")),
         Verdict::Ok => String::new(),
     };
-    format!("{} [{}]\n{}{}", probe.cell, verdict.kind(), indent(&probe.method()), detail)
+    format!("{} [{}]\n{}{}", probe.cell, verdict.kind(), indent(&probe.source()), detail)
 }
 
 fn indent(src: &str) -> String {
@@ -2071,14 +2108,14 @@ fn indent(src: &str) -> String {
 /// `ROUNDHOUSE_PROBES_REPORT=<file>`: every cell as JSON. A `{target}` in
 /// the name is replaced by the target's; otherwise the target's name goes
 /// before the extension, so the three tests do not write one file.
-fn report(target: &dyn Target, outcome: &Outcome) {
+fn report(name: &str, outcome: &Outcome) {
     let Some(path) = std::env::var("ROUNDHOUSE_PROBES_REPORT").ok().filter(|p| !p.is_empty()) else { return };
     let path = if path.contains("{target}") {
-        path.replace("{target}", target.name())
+        path.replace("{target}", name)
     } else {
         match path.rsplit_once('.') {
-            Some((stem, ext)) if !ext.contains('/') => format!("{stem}.{}.{ext}", target.name()),
-            _ => format!("{path}.{}", target.name()),
+            Some((stem, ext)) if !ext.contains('/') => format!("{stem}.{name}.{ext}"),
+            _ => format!("{path}.{name}"),
         }
     };
     let cells: Vec<Value> = outcome
@@ -2094,12 +2131,12 @@ fn report(target: &dyn Target, outcome: &Outcome) {
                 _ => (Value::Null, Value::Null),
             };
             json!({
-                "cell": p.cell, "verdict": v.map(|v| v.kind()), "src": p.method(),
+                "cell": p.cell, "verdict": v.map(|v| v.kind()), "src": p.source(),
                 "tuples": e.tuples, "want": e.answers, "got": got, "detail": detail,
             })
         })
         .collect();
-    let doc = json!({ "target": target.name(), "cells": cells, "dropped_by_cruby": outcome.dropped });
+    let doc = json!({ "target": name, "cells": cells, "dropped_by_cruby": outcome.dropped });
     std::fs::write(&path, serde_json::to_vec_pretty(&doc).unwrap()).expect("write ROUNDHOUSE_PROBES_REPORT");
 }
 
@@ -2446,4 +2483,416 @@ fn link_node_modules(emitted: &Path) -> Option<()> {
     #[cfg(not(unix))]
     panic!("the TypeScript probes link node_modules, which needs a Unix symlink");
     Some(())
+}
+
+// View probes: view helpers the apps call, written in an ERB view of the blog,
+// compiled to Ruby, served in process, and compared with what ActionView
+// writes for the same view under `load_defaults 8.1`.
+
+/// A view cell's name begins so: `html:<production>(s)#<position>`.
+pub const VIEW_CELL: &str = "html:";
+
+/// View helpers that two or more of Campfire, Lobsters and Mastodon call, each
+/// written in an ERB view: `(production, the helper it calls, an ERB expression
+/// over the String a0)`; a block form (`do |f| %>…<% end`) spans tags.
+/// `button_to` and `form_with` have a production for each spelling probed. A
+/// literal `<` goes where text is escaped, so that the escaping shows. A form's
+/// URL is ASCII: Rails raises on any other (`URI must be ascii only`, reading the
+/// action for its per-form token). `message` and `url` are not helpers: they
+/// are the partial locals the apps read under those names (Campfire's
+/// `messages/_actions`).
+pub const VIEW_PRODUCTIONS: &[(&str, &str, &str)] = &[
+    ("button_to", "button_to", r#"button_to("Go" + a0, "/b")"#),
+    ("button_to(url)", "button_to", r#"button_to("Go" + a0, "/b?n=" + a0.length.to_s)"#),
+    ("button_to-do", "button_to", r#"button_to("/b") do %>Go<%= a0 %><% end"#),
+    ("capture", "capture", r#"capture { "<" + a0 }"#),
+    ("concat", "concat", r#"capture { concat("<" + a0) }"#),
+    ("content_for?", "content_for?", "content_for?(:fz).to_s + a0"),
+    ("content_tag", "content_tag", r#"content_tag(:span, "<" + a0, title: a0)"#),
+    ("controller_name", "controller_name", "controller_name + a0"),
+    ("csrf_meta_tags", "csrf_meta_tags", "content_tag(:div, csrf_meta_tags, title: a0)"),
+    ("form_with", "form_with", r#"form_with(url: "/b") do |f| %><%= f.text_field(:q, value: a0) %><% end"#),
+    ("form_with{}", "form_with", r#"form_with(url: "/b") { |f| f.text_field(:q, value: a0) }"#),
+    ("h", "h", r#"h("<" + a0)"#),
+    ("hidden_field_tag", "hidden_field_tag", r#"hidden_field_tag("q", a0)"#),
+    ("image_tag", "image_tag", r#"image_tag("https://h/x" + a0 + ".png", alt: a0)"#),
+    ("image_url", "image_url", r#"image_url("https://h/x" + a0 + ".png")"#),
+    ("link_to", "link_to", r#"link_to("<" + a0, "/b?q=" + a0)"#),
+    ("link_to_if", "link_to_if", r#"link_to_if(a0.empty?, "<" + a0, "/b")"#),
+    ("number_with_delimiter", "number_with_delimiter", "number_with_delimiter(a0.length * 1000003)"),
+    ("params", "params", "params[:q].to_s + a0"),
+    ("raw", "raw", r#"raw("<b>" + a0)"#),
+    ("render", "render", r#"render(partial: "fz/message", locals: { message: "<" + a0 })"#),
+    ("request", "request", "request.path + a0"),
+    ("simple_format", "simple_format", r#"simple_format("a\n\n" + a0)"#),
+    ("stylesheet_link_tag", "stylesheet_link_tag", r#"stylesheet_link_tag("https://h/app" + a0 + ".css")"#),
+    ("tag", "tag", "tag(:br, class: a0)"),
+    ("tag.span", "tag", r#"tag.span(a0, class: "c")"#),
+    ("url_for", "url_for", r#"url_for("/x?q=" + a0)"#),
+    ("word_wrap", "word_wrap", r#"word_wrap("aaa " + a0 + " bbb", line_width: 3)"#),
+    ("message", "message", r#"render(partial: "fz/message", locals: { message: a0 })"#),
+    ("url", "url", r#"render(partial: "fz/url", locals: { url: "/b?q=" + a0 })"#),
+];
+
+/// The partials the productions render, by their path under `app/views`.
+pub const VIEW_PARTIALS: &[(&str, &str)] =
+    &[("fz/_message.html.erb", "<i><%= message %></i>"), ("fz/_url.html.erb", "<%= link_to \"u\", url %>")];
+
+/// Where in the view the expression stands (`{e}`), the value (`{v}`, a Ruby
+/// literal) reaching it as a local, or as the parameter of a block the view
+/// iterates.
+pub const VIEW_POSITIONS: &[(&str, &str)] = &[
+    ("tag", "<% a0 = {v} %><%= {e} %>"),
+    ("attr", "<% a0 = {v} %><b title=\"<%= {e} %>\"></b>"),
+    ("block", "<% [{v}].each do |a0| %><%= {e} %><% end %>"),
+];
+
+/// The request every view cell is served on: a query `params` reads, with a
+/// character to escape, and a browser `allow_browser` lets through.
+const VIEW_QUERY: &str = "q=p%3Cq";
+const VIEW_USER_AGENT: &str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
+
+/// The view cells' ids, and their controls'.
+const VIEW_ID: usize = 2_000_000;
+const VIEW_CONTROL_ID: usize = 2_900_000;
+
+const VIEW_LEDGER_HEADER: &str = "\
+# Every view cell of tests/differential_probes.rs that the emitted Ruby does not render as
+# ActionView 8.1.4 under load_defaults 8.1, one per line: <kind>\\t<cell>, and for `wrong`
+# \\t<the values it renders otherwise on>. Kinds as in ruby.ledger; dropped: ActionView
+# rendered it on no value. Rewritten by ROUNDHOUSE_PROBES_BLESS=1 on a run of the whole table.
+";
+
+fn view_cell(id: usize, cell: String, pattern: &str, expr: &str) -> Probe {
+    Probe {
+        id,
+        cell,
+        params: vec![("a0".into(), Ty::S)],
+        ret: Ty::S,
+        body: vec![pattern.replace("{e}", expr)],
+        tuples: Ty::S.values().iter().map(|v| vec![v.to_string()]).collect(),
+    }
+}
+
+/// A view cell's ERB on one tuple.
+fn view_fragment(probe: &Probe, tuple: &[String]) -> String {
+    probe.body[0].replace("{v}", &tuple[0])
+}
+
+/// The cells of `productions` (as `VIEW_PRODUCTIONS`) in `positions`, on every
+/// String edge value, numbered from `first_id`.
+pub fn view_cells(productions: &[(&str, &str, &str)], positions: &[(&str, &str)], first_id: usize) -> Vec<Probe> {
+    let mut probes = Vec::new();
+    for (k, &(production, _, expr)) in productions.iter().enumerate() {
+        for (j, &(position, pattern)) in positions.iter().enumerate() {
+            let cell = format!("{VIEW_CELL}{production}(s)#{position}");
+            probes.push(view_cell(first_id + k * positions.len() + j, cell, pattern, expr));
+        }
+    }
+    probes
+}
+
+/// Every production in every position, on every String edge value; under
+/// `ROUNDHOUSE_PROBES`, the cells whose name contains it.
+pub fn view_matrix() -> Vec<Probe> {
+    let keep = cell_filter();
+    view_cells(VIEW_PRODUCTIONS, VIEW_POSITIONS, VIEW_ID).into_iter().filter(|p| keep(&p.cell)).collect()
+}
+
+/// The value itself in each position: the scaffold (route, action, template,
+/// driver) with nothing in it.
+pub fn view_controls() -> Vec<Probe> {
+    VIEW_POSITIONS
+        .iter()
+        .enumerate()
+        .map(|(j, &(position, pattern))| view_cell(VIEW_CONTROL_ID + j, format!("{VIEW_CELL}control#{position}"), pattern, "a0"))
+        .collect()
+}
+
+/// What ActionView writes for each view cell, by id, its tokens masked
+/// (`differential_probes_view_oracle.rb`); `None` once `prerequisite::missing`
+/// said why there is nothing.
+pub fn actionview(probes: &[Probe]) -> Option<BTreeMap<usize, Expected>> {
+    let dir = scratch::dir("roundhouse-differential-probes-views");
+    let partials: serde_json::Map<String, Value> = VIEW_PARTIALS.iter().map(|(p, erb)| (p.to_string(), json!(erb))).collect();
+    let input = json!({
+        "partials": partials, "query": VIEW_QUERY, "user_agent": VIEW_USER_AGENT,
+        "cells": probes.iter().map(|p| json!({
+            "id": p.id, "path": format!("/fz/c{}", p.id), "tuples": p.tuples,
+            "fragments": p.tuples.iter().map(|t| view_fragment(p, t)).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    });
+    let mut expected = run_oracle(&dir, "differential_probes_view_oracle.rb", &input)?;
+    for e in expected.values_mut() {
+        e.answers = e.answers.iter().map(|a| mask_tokens(a)).collect();
+    }
+    Some(expected)
+}
+
+/// The blog with a controller of its own serving each view cell at
+/// `/fz/c<id>`, from a template that holds the cell's ERB on each of its
+/// tuples between markers (`view_fragments` reads them back).
+fn compose_views(probes: &[&Probe], expected: &BTreeMap<usize, Expected>) -> emit_and_run::Overlay {
+    let mut controller = String::from("class FzController < ActionController::Base\n  layout false\n");
+    let mut routes = String::new();
+    let mut overlay = emit_and_run::real_blog();
+    for p in probes {
+        let _ = write!(controller, "\n  def c{}\n  end\n", p.id);
+        let _ = writeln!(routes, "  get \"/fz/c{0}\" => \"fz#c{0}\"", p.id);
+        let template: String = expected[&p.id]
+            .tuples
+            .iter()
+            .enumerate()
+            .map(|(k, t)| format!("<!--fz {k}-->{}<!--/fz-->\n", view_fragment(p, t)))
+            .collect();
+        overlay = overlay.write(&format!("app/views/fz/c{}.html.erb", p.id), &template);
+    }
+    controller.push_str("end\n");
+    for (path, erb) in VIEW_PARTIALS {
+        overlay = overlay.write(&format!("app/views/{path}"), erb);
+    }
+    let draw = "Rails.application.routes.draw do\n";
+    overlay.write("app/controllers/fz_controller.rb", &controller).edit("config/routes.rb", draw, &format!("{draw}{routes}"))
+}
+
+/// The fragments of a cell's page, read from their markers
+/// (`<!--fz <k>-->…<!--/fz-->`) in order, up to the first one missing.
+pub fn view_fragments(html: &str) -> Vec<String> {
+    let marker = Regex::new(r"(?s)<!--fz (\d+)-->(.*?)<!--/fz-->").unwrap();
+    let mut out = Vec::new();
+    for c in marker.captures_iter(html) {
+        if c[1].parse::<usize>().ok() != Some(out.len()) {
+            break;
+        }
+        out.push(c[2].to_string());
+    }
+    out
+}
+
+/// A cell's page as answers: its fragments when the page is exactly them,
+/// each marked and followed by a newline, as `compose_views` writes the
+/// template (`layout false`); otherwise the whole page, one answer, so that
+/// anything rendered outside a fragment, twice or out of order shows.
+pub fn view_page(html: &str) -> Vec<String> {
+    let fragments = view_fragments(html);
+    let rebuilt: String = fragments.iter().enumerate().map(|(k, f)| format!("<!--fz {k}-->{f}<!--/fz-->\n")).collect();
+    if rebuilt == html { fragments } else { vec![html.to_string()] }
+}
+
+/// `html` with the value of each authenticity token hidden: an `<input>`
+/// named `authenticity_token`, a `<meta>` named `csrf-token`. A token is
+/// random per session and per form; its name, its place and everything around
+/// it stay compared, and an empty token stays as it is. (In a cell that
+/// already differs, a token gone missing would not change the ledger, which
+/// keeps the values a cell differs on, not how.)
+pub fn mask_tokens(html: &str) -> String {
+    let tag = Regex::new(r"<(?:input|meta)\b[^>]*>").unwrap();
+    // The attribute itself, after a space (not `data-value=`), and only a value that is there.
+    let value = Regex::new(r#"(\s)(value|content)="[^"]+""#).unwrap();
+    tag.replace_all(html, |c: &regex::Captures| {
+        let t = &c[0];
+        if t.contains(r#"name="authenticity_token""#) || t.contains(r#"name="csrf-token""#) {
+            value.replace_all(t, r#"$1$2="TOKEN""#).into_owned()
+        } else {
+            t.to_string()
+        }
+    })
+    .into_owned()
+}
+
+/// The driver's output as `compare` reads it: each page read back into its
+/// answers (`view_page`), tokens masked (`FZ <id> <JSON array>`); a `PANIC`
+/// as it is.
+fn view_answers(stdout: &str) -> String {
+    let mut out = String::new();
+    for (id, answer) in printed_answers(stdout) {
+        let answer = match serde_json::from_str::<String>(&answer) {
+            Ok(html) => serde_json::to_string(&view_page(&html).iter().map(|f| mask_tokens(f)).collect::<Vec<_>>()).unwrap(),
+            Err(_) => answer,
+        };
+        let _ = writeln!(out, "FZ {id} {answer}");
+    }
+    out
+}
+
+/// The emitted blog asked for each cell's page in process (`Main.run_rack`):
+/// `FZ <id> <the body, JSON>`, or `FZ <id> PANIC <what was raised>` when the
+/// request raised or answered other than 200.
+fn run_view_driver(emitted: &Path, probes: &[&Probe]) -> Option<Ran> {
+    let mut driver = format!(
+        "# encoding: utf-8\n$stdout.sync = true\nrequire File.expand_path(\"main\", Dir.pwd)\nMain.configure_default_adapter!\n\
+         require \"json\"\nrequire \"stringio\"\nputs \"FZ-LOADED\"\nQUERY = {VIEW_QUERY:?}\nAGENT = {VIEW_USER_AGENT:?}\n\
+         def fz_view(id)\n  status, _headers, body = Main.run_rack(\"REQUEST_METHOD\" => \"GET\", \"PATH_INFO\" => \"/fz/c#{{id}}\",\n\
+         \x20   \"QUERY_STRING\" => QUERY, \"HTTP_USER_AGENT\" => AGENT, \"rack.input\" => StringIO.new(\"\"))\n\
+         \x20 html = +\"\"\n  body.each {{ |part| html << part }}\n\
+         \x20 raise \"answered #{{status}}: #{{html[0, 200]}}\" unless status == 200\n\
+         \x20 puts \"FZ #{{id}} #{{JSON.generate(html)}}\"\n\
+         rescue Exception => e\n  puts \"FZ #{{id}} PANIC #{{e.class}}: #{{e.message[0, 200].inspect}}\"\nend\n"
+    );
+    for p in probes {
+        let _ = writeln!(driver, "fz_view({})", p.id);
+    }
+    driver.push_str("puts \"FZ-DONE\"\n");
+    std::fs::write(emitted.join("differential_probes_views.rb"), driver).expect("write the view driver");
+    let mut command = emit_and_run::ruby();
+    command.args(["-W0", "differential_probes_views.rb"]).current_dir(emitted).env("BLOG_DB", ":memory:");
+    timed("ruby run", || run_within(command, run_limit()))
+}
+
+/// The cells whose emitted view does not load: Prism's syntax errors in each
+/// cell's view, else the view a load error's frame names.
+fn view_load_errors(emitted: &Path, active: &[&Probe], ran: &Ran) -> Vec<(usize, String)> {
+    let view = Regex::new(r"app/views/fz/c(\d+)\.rb").unwrap();
+    let mut out = Vec::new();
+    let mut prism = emit_and_run::ruby();
+    prism.args(["-rprism", "-e", "ARGV.each { |f| Prism.parse_file(f).errors.each { |e| puts \"#{f}:#{e.location.start_line}: #{e.message}\" } }"]);
+    for p in active {
+        prism.arg(emitted.join(format!("app/views/fz/c{}.rb", p.id)));
+    }
+    let syntax = run_within(prism, build_limit()).map(|r| r.stdout).unwrap_or_default();
+    let frames = Regex::new(r"(?m)^.*app/views/fz/c\d+\.rb:\d+.*$").unwrap();
+    let mentions: Vec<&str> = if syntax.trim().is_empty() {
+        frames.find_iter(&ran.stderr).map(|m| m.as_str()).take(1).collect()
+    } else {
+        syntax.lines().collect()
+    };
+    for m in mentions {
+        if let Some(id) = view.captures(m).and_then(|c| c[1].parse().ok()) {
+            out.push((id, m.trim().to_string()));
+        }
+    }
+    out
+}
+
+/// Run the table's view cells (`run_views_of`); `None` when `ROUNDHOUSE_PROBES`
+/// selects none of them.
+pub fn run_views() -> Option<Outcome> {
+    let probes = view_matrix();
+    if probes.is_empty() {
+        return None;
+    }
+    run_views_of(probes)
+}
+
+/// Run view cells on the Ruby target: ActionView first; then emit the blog
+/// with every cell's view, drop the cells refused, the cell the program
+/// stopped at, and those whose view does not load, and again, until the app
+/// serves every cell; then compare. The controls are served first, and must
+/// all have answered. `None` once `prerequisite::missing` said why.
+pub fn run_views_of(probes: Vec<Probe>) -> Option<Outcome> {
+    let expected = timed("oracle", || actionview(&[probes.clone(), view_controls()].concat()))?;
+    settle_views(probes, expected)
+}
+
+/// `run_views_of` past the oracle, with ActionView's answers given.
+pub fn settle_views(probes: Vec<Probe>, expected: BTreeMap<usize, Expected>) -> Option<Outcome> {
+    let mut probes = probes;
+    let controls = view_controls();
+    let unanswered: Vec<&str> = controls
+        .iter()
+        .filter(|c| expected.get(&c.id).is_none_or(|e| e.tuples.len() != c.tuples.len()))
+        .map(|c| c.cell.as_str())
+        .collect();
+    assert!(unanswered.is_empty(), "ActionView does not render every value of these controls: {unanswered:?}");
+    let dropped: Vec<String> = probes.iter().filter(|p| !expected.contains_key(&p.id)).map(|p| p.cell.clone()).collect();
+    probes.retain(|p| expected.contains_key(&p.id));
+    // The controls first: a scaffold that does not answer stops at a control, not at a cell.
+    let mut probes: Vec<Probe> = controls.iter().cloned().chain(probes).collect();
+    let owner = Regex::new(r"app/views/fz/c(\d+)\.").unwrap();
+    let action = Regex::new(r"app/controllers/fz_controller\.rb:(\d+)").unwrap();
+    let mut verdicts: BTreeMap<usize, Verdict> = BTreeMap::new();
+    let mut emits = 0;
+    loop {
+        let active: Vec<&Probe> = probes.iter().filter(|p| !verdicts.contains_key(&p.id)).collect();
+        if active.is_empty() {
+            break;
+        }
+        emits += 1;
+        assert!(emits <= 20, "view probes: 20 emits used up; {} cells were still being settled", active.len());
+        let overlay = timed("compose", || compose_views(&active, &expected));
+        let (emitted, app, errors) = timed("emit", || overlay.emit_with_app(BuildTarget::Ruby));
+        if !errors.is_empty() {
+            // An error in a cell's view, or in its action: `compose_views` writes two
+            // lines, then three per action (a blank line, `def c<id>`, `end`).
+            let owner_of = |text: &str| -> Option<usize> {
+                if let Some(c) = owner.captures(text) {
+                    return c[1].parse().ok();
+                }
+                let line: usize = action.captures(text)?[1].parse().ok()?;
+                active.get(line.checked_sub(3)? / 3).map(|p| p.id)
+            };
+            let mut outside = Vec::new();
+            for d in &errors {
+                let rendered = d.render(&app.sources);
+                match owner_of(&rendered).filter(|id| active.iter().any(|p| p.id == *id)) {
+                    Some(id) => {
+                        verdicts.entry(id).or_insert(Verdict::Refused(rendered));
+                    }
+                    None => outside.push(rendered),
+                }
+            }
+            assert!(outside.is_empty(), "view probes: errors no cell owns:\n{}", outside.join("\n"));
+            continue;
+        }
+        let ran = timed("target", || run_view_driver(&emitted, &active))?;
+        // A run counts once its process has also exited cleanly: a shutdown that fails or
+        // hangs after the last line is no answer.
+        let done = ran.stdout.lines().any(|l| l == "FZ-DONE");
+        if done && ran.success && !ran.timed_out {
+            verdicts.extend(compare(&active, &expected, &[view_answers(&ran.stdout)]));
+            break;
+        }
+        assert!(!done, "view probes: every cell answered, then the process did not exit cleanly:\n{}", tail(&ran.stderr));
+        if ran.stdout.lines().any(|l| l == "FZ-LOADED") {
+            let printed = printed_answers(&ran.stdout);
+            let message = if ran.timed_out { "no output within the idle limit".to_string() } else { tail(&ran.stderr) };
+            let Some(culprit) = active.iter().find(|p| !printed.contains_key(&p.id)) else {
+                panic!("view probes: every cell answered, then the program stopped before its end:\n{message}")
+            };
+            assert!(culprit.id < VIEW_CONTROL_ID, "the view probe scaffold does not answer: {} stopped the program:\n{message}", culprit.cell);
+            verdicts.insert(culprit.id, Verdict::Panic(format!("the program stopped here: {message}")));
+            continue;
+        }
+        let built = view_load_errors(&emitted, &active, &ran);
+        assert!(!built.is_empty(), "view probes: the emitted blog does not load, and no cell's view is named:\n{}", tail(&ran.stderr));
+        for (id, message) in built {
+            verdicts.entry(id).or_insert(Verdict::Build(message));
+        }
+    }
+    let broken: Vec<String> = controls
+        .iter()
+        .filter(|c| !matches!(verdicts[&c.id], Verdict::Ok | Verdict::Wrong { .. }))
+        .map(|c| format!("{}: {:?}", c.cell, verdicts[&c.id]))
+        .collect();
+    assert!(broken.is_empty(), "the view probe scaffold does not answer:\n{}", broken.join("\n"));
+    probes.retain(|p| p.id < VIEW_CONTROL_ID);
+    verdicts.retain(|id, _| *id < VIEW_CONTROL_ID);
+    Some(Outcome { probes, expected, verdicts, dropped })
+}
+
+/// The view test: run the view cells, say what they covered, and hold them to
+/// `tests/differential_probes/ruby-view.ledger`.
+pub fn check_views(known: &[Known]) {
+    let start = Instant::now();
+    let Some(outcome) = run_views() else { return };
+    print_times("ruby-view", start.elapsed());
+    let helpers: std::collections::BTreeSet<&str> = VIEW_PRODUCTIONS
+        .iter()
+        .filter(|(production, _, _)| outcome.probes.iter().any(|p| p.cell.starts_with(&format!("{VIEW_CELL}{production}("))))
+        .map(|(_, helper, _)| *helper)
+        .collect();
+    let locals = ["message", "url"];
+    let values: usize = outcome.expected.iter().filter(|(id, _)| **id < VIEW_CONTROL_ID).map(|(_, e)| e.tuples.len()).sum();
+    // Written past the test harness's capture, so a passing run says what it covered.
+    let summary = format!(
+        "view probes, ruby: {} cells ({} renders) of {} helpers and {} partial locals: {}\n",
+        outcome.probes.len(),
+        values,
+        helpers.iter().filter(|h| !locals.contains(h)).count(),
+        helpers.iter().filter(|h| locals.contains(h)).count(),
+        helpers.iter().copied().collect::<Vec<_>>().join(" "),
+    );
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), summary.as_bytes());
+    judge("ruby-view", VIEW_LEDGER_HEADER, &outcome, known, &[]);
 }
