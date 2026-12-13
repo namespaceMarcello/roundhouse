@@ -16418,75 +16418,111 @@ fn read_yjit<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> crate::app::Yjit {
 
 /// A statement of one config file that [`read_yjit`] replays.
 enum YjitStep {
-    /// `config.load_defaults <version>`, outside any condition.
+    /// `config.load_defaults <version>`.
     Defaults(f64),
-    /// `config.yjit = <value>`: `Some` for a literal `true` or `false` outside any condition, `None` for any other
-    /// value (an options Hash, `ENV[…]`) or any assignment under an `if`, `unless` or `case`, which reads as off: what
-    /// the app had before the emitted boot carried the setting.
+    /// `config.yjit = <value>`: `Some` for a literal `true` or `false` that runs as the file loads, `None` for any
+    /// other value (an options Hash, `ENV[…]`) or an assignment that may run later, once or never (see
+    /// [`yjit_steps`]). `None` reads as off: what the app had before the emitted boot carried the setting.
     Set(Option<bool>),
 }
 
-/// The `config.load_defaults` and `config.yjit =` calls of one file, in source order. Only Rails' own receivers
+/// The `config.load_defaults` and `config.yjit =` statements of one file, in source order, among those Rails runs as
+/// it loads the file: the top level, a class or module body, a `configure do … end` block. A `config.yjit =` anywhere
+/// else (a method or lambda body, another block, a condition, `&&` or `||`) is `Set(None)`. Only Rails' own receivers
 /// count: `config` (`self.config`), `Rails.application.config`, `Rails.configuration`; `config.x.….yjit` is the app's.
 fn yjit_steps(source: &[u8]) -> Vec<YjitStep> {
-    struct Steps<'s> {
+    struct Reader<'s> {
         src: &'s [u8],
-        branches: usize,
         out: Vec<YjitStep>,
     }
-    impl Steps<'_> {
+    const CONFIG: &[&str] = &["config", "self.config", "Rails.application.config"];
+    fn statements(node: Option<ruby_prism::Node<'_>>) -> Vec<ruby_prism::Node<'_>> {
+        match node {
+            Some(node) => match node.as_statements_node() {
+                Some(list) => list.body().iter().collect(),
+                None => vec![node],
+            },
+            None => Vec::new(),
+        }
+    }
+    impl Reader<'_> {
         fn text(&self, node: &ruby_prism::Node<'_>) -> String {
             let loc = node.location();
             String::from_utf8_lossy(&self.src[loc.start_offset()..loc.end_offset()]).split_whitespace().collect()
         }
-        fn receiver_is(&self, call: &ruby_prism::CallNode<'_>, names: &[&str]) -> bool {
+        fn receiver_in(&self, call: &ruby_prism::CallNode<'_>, names: &[&str]) -> bool {
             call.receiver().is_some_and(|r| names.contains(&self.text(&r).trim_start_matches("::")))
         }
-    }
-    impl<'pr> ruby_prism::Visit<'pr> for Steps<'_> {
-        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-            let args: Vec<ruby_prism::Node<'pr>> = node.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
-            const CONFIG: &[&str] = &["config", "self.config", "Rails.application.config"];
-            match super::util::constant_id_str(&node.name()) {
-                "yjit=" if args.len() == 1 && (self.receiver_is(node, CONFIG) || self.receiver_is(node, &["Rails.configuration"])) => {
-                    let literal = if args[0].as_true_node().is_some() {
-                        Some(true)
-                    } else if args[0].as_false_node().is_some() {
-                        Some(false)
-                    } else {
-                        None
-                    };
-                    self.out.push(YjitStep::Set(literal.filter(|_| self.branches == 0)));
+        fn yjit_write(&self, call: &ruby_prism::CallNode<'_>) -> bool {
+            super::util::constant_id_str(&call.name()) == "yjit="
+                && (self.receiver_in(call, CONFIG) || self.receiver_in(call, &["Rails.configuration"]))
+        }
+        fn mentions_yjit(&self, node: &ruby_prism::Node<'_>) -> bool {
+            struct Find<'r, 's> {
+                reader: &'r Reader<'s>,
+                found: bool,
+            }
+            impl<'pr> ruby_prism::Visit<'pr> for Find<'_, '_> {
+                fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+                    self.found |= self.reader.yjit_write(node);
+                    ruby_prism::visit_call_node(self, node);
                 }
-                "load_defaults" if args.len() == 1 && self.branches == 0 && self.receiver_is(node, CONFIG) => {
-                    if let Ok(v) = self.text(&args[0]).trim_matches(|c| c == '"' || c == '\'').parse::<f64>() {
-                        self.out.push(YjitStep::Defaults(v));
+            }
+            let mut find = Find { reader: self, found: false };
+            ruby_prism::Visit::visit(&mut find, node);
+            find.found
+        }
+        fn read(&mut self, stmts: Vec<ruby_prism::Node<'_>>) {
+            for stmt in stmts {
+                if let Some(class) = stmt.as_class_node() {
+                    self.read(statements(class.body()));
+                    continue;
+                }
+                if let Some(module) = stmt.as_module_node() {
+                    self.read(statements(module.body()));
+                    continue;
+                }
+                if let Some(call) = stmt.as_call_node() {
+                    let args: Vec<ruby_prism::Node<'_>> =
+                        call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+                    let name = super::util::constant_id_str(&call.name());
+                    if self.yjit_write(&call) && args.len() == 1 && !self.mentions_yjit(&args[0]) {
+                        let literal = if args[0].as_true_node().is_some() {
+                            Some(true)
+                        } else if args[0].as_false_node().is_some() {
+                            Some(false)
+                        } else {
+                            None
+                        };
+                        self.out.push(YjitStep::Set(literal));
+                        continue;
+                    }
+                    if name == "load_defaults" && args.len() == 1 && self.receiver_in(&call, CONFIG) {
+                        if let Ok(v) = self.text(&args[0]).trim_matches(|c| c == '"' || c == '\'').parse::<f64>() {
+                            self.out.push(YjitStep::Defaults(v));
+                        }
+                        continue;
+                    }
+                    if name == "configure"
+                        && (call.receiver().is_none() || self.receiver_in(&call, &["Rails.application"]))
+                        && let Some(block) = call.block().and_then(|b| b.as_block_node())
+                    {
+                        self.read(statements(block.body()));
+                        continue;
                     }
                 }
-                _ => {}
+                if self.mentions_yjit(&stmt) {
+                    self.out.push(YjitStep::Set(None));
+                }
             }
-            ruby_prism::visit_call_node(self, node);
-        }
-        fn visit_if_node(&mut self, node: &ruby_prism::IfNode<'pr>) {
-            self.branches += 1;
-            ruby_prism::visit_if_node(self, node);
-            self.branches -= 1;
-        }
-        fn visit_unless_node(&mut self, node: &ruby_prism::UnlessNode<'pr>) {
-            self.branches += 1;
-            ruby_prism::visit_unless_node(self, node);
-            self.branches -= 1;
-        }
-        fn visit_case_node(&mut self, node: &ruby_prism::CaseNode<'pr>) {
-            self.branches += 1;
-            ruby_prism::visit_case_node(self, node);
-            self.branches -= 1;
         }
     }
     let result = super::prism::parse_silent(source);
-    let mut steps = Steps { src: source, branches: 0, out: Vec::new() };
-    ruby_prism::Visit::visit(&mut steps, &result.node());
-    steps.out
+    let mut reader = Reader { src: source, out: Vec::new() };
+    if let Some(program) = result.node().as_program_node() {
+        reader.read(program.statements().body().iter().collect());
+    }
+    reader.out
 }
 
 /// The version a `config.load_defaults 8.1` / `config.load_defaults(8.1)`

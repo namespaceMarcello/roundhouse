@@ -3642,3 +3642,40 @@ end
     assert_eq!(beside, ["Tessera::Helpers"], "beside the model");
     assert!(nested.contains(&"StaticFiles".to_string()), "nested in the model: {nested:?}");
 }
+
+/// `config.yjit` as the emitted boot reads it (`App::yjit`): only a statement Rails runs as the config file loads
+/// counts.
+mod yjit_reader {
+    use roundhouse::app::YjitDefault;
+    use roundhouse::vfs::FileTree;
+    use std::path::PathBuf;
+
+    fn tree(load_defaults: &str, files: &[(&str, &str)]) -> FileTree {
+        let application = format!(
+            "module Shop\n  class Application < Rails::Application\n    config.load_defaults {load_defaults}\n  end\nend\n"
+        );
+        let mut tree: FileTree = [
+            ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n".to_string()),
+            ("config/application.rb", application),
+        ]
+        .into_iter()
+        .map(|(p, c)| (PathBuf::from(p), c.into_bytes()))
+        .collect();
+        tree.extend(files.iter().map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec())));
+        tree
+    }
+
+    #[test]
+    fn an_assignment_behind_a_short_circuit_reads_as_off() {
+        let files = [("config/initializers/yjit.rb", "false && (Rails.application.config.yjit = true)\n")];
+        let app = roundhouse::ingest::ingest_app_from_tree(tree("7.1", &files)).expect("ingest");
+        assert_eq!(app.yjit.default, YjitDefault::Off);
+    }
+
+    #[test]
+    fn an_assignment_in_a_method_nobody_calls_reads_as_off() {
+        let files = [("config/initializers/yjit.rb", "def configure_yjit\n  Rails.application.config.yjit = true\nend\n")];
+        let app = roundhouse::ingest::ingest_app_from_tree(tree("7.1", &files)).expect("ingest");
+        assert_eq!(app.yjit.default, YjitDefault::Off);
+    }
+}
