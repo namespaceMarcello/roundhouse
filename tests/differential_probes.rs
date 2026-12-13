@@ -17,6 +17,8 @@ mod emit_and_run;
 mod prerequisite;
 #[path = "support/differential_probes.rs"]
 mod differential_probes;
+#[path = "support/scratch.rs"]
+mod scratch;
 
 use std::time::{Duration, Instant};
 
@@ -486,7 +488,7 @@ fn pruning_takes_a_typescript_member_out_whole_and_nothing_else() {
 #[test]
 fn the_typescript_take_out_removes_the_cell_named_and_its_runner_and_no_other() {
     use differential_probes::typescript_take_out;
-    let dir = std::env::temp_dir().join(format!("differential-probes-take-out-{}", std::process::id()));
+    let dir = scratch::dir("differential-probes-take-out");
     std::fs::create_dir_all(dir.join("app/models")).expect("mkdir");
     let cell = |id: u32| {
         format!("  static fz_{id}(a0: string): string {{\n    return a0;\n  }}\n  static fz_run_{id}(): string[] {{\n    return [Article.fz_{id}(\"a\")];\n  }}\n")
