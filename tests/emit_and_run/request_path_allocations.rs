@@ -48,3 +48,34 @@ n = objects { SqliteAdapter.quote_column_name(string) }
 raise "quoting \"title\" allocates #{n} objects, want 1" unless n == 1
 "##);
 }
+
+/// `Rails.env` is one object per environment while the name stays, and
+/// answers a name set later at once.
+#[test]
+fn rails_env_is_one_object_per_environment() {
+    run(r##"
+env = Rails.env
+raise "Rails.env is #{env.inspect}, want test" unless env.test? && env == "test" && "test" == env
+raise "Rails.env is a new object on each call" unless Rails.env.equal?(env)
+n = objects { Rails.env }
+raise "Rails.env allocates #{n} objects per call, want 0" unless n == 0
+original = Rails.env_name
+begin
+  Rails.env_name = "production"
+  raise "after env_name = production, Rails.env is #{Rails.env.inspect}" unless Rails.env.production? && !Rails.env.local?
+  Rails.env_name = "staging"
+  raise "after env_name = staging, Rails.env is #{Rails.env.inspect}" unless Rails.env.to_s == "staging" && !Rails.env.production?
+  Rails.env_name = nil
+  raise "with no env_name, Rails.env is #{Rails.env.inspect}, want development" unless Rails.env.development?
+ensure
+  Rails.env_name = original
+end
+raise "Rails.env did not come back to test" unless Rails.env.test?
+# An `env` defined later (a test's stub) replaces this one, as it would the shared body.
+kept = Rails.singleton_class.instance_method(:env)
+Rails.define_singleton_method(:env) { "stubbed" }
+raise "a Rails.env defined later is not the one answered" unless Rails.env == "stubbed"
+Rails.singleton_class.define_method(:env, kept)
+raise "Rails.env did not come back after the stub" unless Rails.env.test?
+"##);
+}
