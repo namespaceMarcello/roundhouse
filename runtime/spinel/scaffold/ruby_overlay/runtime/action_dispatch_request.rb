@@ -145,8 +145,11 @@ module ActionDispatch
       (@env["REQUEST_METHOD"] || "GET").upcase
     end
 
-    def get? = request_method == "GET"
-    def post? = request_method == "POST"
+    # The verb compared as it stands before it is upcased: a request's own verb is already upper case, and
+    # `request_method` copies it on every call (`get?` and `head?` are asked several times a request). The same
+    # answer, as an upper-case verb equal to the literal upcases to it.
+    def get? = request_method_is?("GET")
+    def post? = request_method_is?("POST")
     # Do not route `put?` through `request_method` — that helper upcases,
     # while Rack/Rails compare the raw env value to literal `"PUT"` (so
     # `"put"` must stay false). Shared `runtime/ruby` `put?` is likewise
@@ -160,7 +163,13 @@ module ActionDispatch
     # beside it answers the same questions for the analyzer and the
     # strict targets, so a predicate has to land in both or the one
     # that runs is the one still missing it.
-    def head? = request_method == "HEAD"
+    def head? = request_method_is?("HEAD")
+
+    def request_method_is?(verb)
+      method = @env["REQUEST_METHOD"] || "GET"
+      method == verb || method.upcase == verb
+    end
+    private :request_method_is?
 
     def path
       @env["PATH_INFO"] || "/"
